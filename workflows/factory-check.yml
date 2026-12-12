@@ -1,0 +1,355 @@
+# factory-check-version: 1
+# ソフトウェアファクトリーの PR の必須チェック（雛形）。置き方は docs/factory-check.md。
+# 検査の本体は、下の heredoc に埋めてある（PR が本体を書き換えるには、この yml を変える push が要るため）。
+name: factory-check
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: factory-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  factory-check:
+    name: factory-check
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: install gitleaks
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/gitleaks"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $dir/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/gitleaks.tar.gz" -C "$dir" gitleaks
+          echo "FACTORY_GITLEAKS=$dir/gitleaks" >> "$GITHUB_ENV"
+
+      - name: check
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.head_ref }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          FACTORY_BRANCH_PREFIX: ${{ vars.FACTORY_BRANCH_PREFIX }}
+          FACTORY_BOT_NAME: ${{ vars.FACTORY_BOT_NAME }}
+          FACTORY_BOT_EMAIL: ${{ vars.FACTORY_BOT_EMAIL }}
+          FACTORY_BOT_LOGIN: ${{ vars.FACTORY_BOT_LOGIN }}
+          FACTORY_CHECK_EXTRA_FORBIDDEN: ${{ vars.FACTORY_CHECK_EXTRA_FORBIDDEN }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'FACTORY_CHECK_PY'
+          import fnmatch
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
+
+          FAILS = []
+          SHA_RE = re.compile(r"[0-9a-f]{40}")
+          CTRL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+          def clean(text):
+              return CTRL.sub("?", str(text))
+
+
+          def fail(code, detail=""):
+              FAILS.append(code)
+              print("factory-check: " + code + (" " + clean(detail) if detail else ""))
+
+
+          def git(*args, stdin=None):
+              r = subprocess.run(["git", *args], capture_output=True, input=stdin)
+              return r.returncode, r.stdout
+
+
+          # 走査と名前の集合に使う git log・git diff には、必ず付ける（属性・textconv・外部 diff で中身を隠させない。NUL を含むファイルも読む）
+          DIFF_FLAGS = ["--text", "--no-textconv", "--no-ext-diff"]
+          # マージのコミットが持ち込んだ中身（衝突の解決・作為の変更）を見る。git 2.36 以上。使えなければ、閉じる側に倒す
+          REMERGE = ["--merges", "--diff-merges=remerge"]
+
+
+          def text(raw):
+              return raw.decode("utf-8", "surrogateescape")
+
+
+          def short(sha):
+              return sha[:8]
+
+
+          BASE = os.environ.get("BASE_SHA", "")
+          HEAD = os.environ.get("HEAD_SHA", "")
+          HEAD_REF = os.environ.get("HEAD_REF", "")
+          PR_AUTHOR = os.environ.get("PR_AUTHOR", "")
+          PREFIX = os.environ.get("FACTORY_BRANCH_PREFIX", "")
+          BOT_NAME = os.environ.get("FACTORY_BOT_NAME", "")
+          BOT_EMAIL = os.environ.get("FACTORY_BOT_EMAIL", "")
+          BOT_LOGIN = os.environ.get("FACTORY_BOT_LOGIN", "")
+          EXTRA = os.environ.get("FACTORY_CHECK_EXTRA_FORBIDDEN", "")
+          GITLEAKS = os.environ.get("FACTORY_GITLEAKS", "")
+
+          # ---- 共通: 範囲 ----
+          range_ok = True
+          for label, sha in (("base", BASE), ("head", HEAD)):
+              if not SHA_RE.fullmatch(sha) or git("cat-file", "-e", sha + "^{commit}")[0] != 0:
+                  fail("range-invalid", label)
+                  range_ok = False
+          commits = []
+          if range_ok:
+              rc, out = git("rev-list", "--parents", BASE + ".." + HEAD)
+              if rc != 0:
+                  fail("range-invalid", "rev-list")
+                  range_ok = False
+              else:
+                  commits = [line.split() for line in text(out).splitlines() if line.strip()]
+                  if not commits:
+                      fail("range-empty")
+                      range_ok = False
+
+          has_merge = any(len(c) == 3 for c in commits)
+          for c in commits:
+              if len(c) >= 4:  # 3 親以上のマージは、remerge の差分が出ない（git が飛ばす）ので、中身を見られない。誰の PR でも落とす
+                  fail("merge-unsupported", short(c[0]))
+
+          config_ok = all((PREFIX, BOT_NAME, BOT_EMAIL, BOT_LOGIN))
+          if not config_ok:
+              fail("config-missing")
+
+
+          # ---- 検査 1: 秘密 ----
+          def parse_added(raw):
+              """diff の出力から、足された行（先頭の + を外したもの）。見出しは位置で読み飛ばす（`diff ` で始まる行から最初の `@@` まで）。"""
+              lines, in_hunk = [], False
+              for line in raw.split(b"\n"):
+                  if line.startswith(b"diff "):
+                      in_hunk = False
+                  elif line.startswith(b"@@"):
+                      in_hunk = True
+                  elif in_hunk and line.startswith(b"+"):
+                      lines.append(line[1:])
+              return lines
+
+
+          def diff_added():
+              """まとめた差分（最後の状態）の足された行。失敗は None。"""
+              rc, out = git("diff", "--no-renames", *DIFF_FLAGS, "-U0", BASE + "..." + HEAD)
+              return parse_added(out) if rc == 0 else None
+
+
+          def history_added():
+              """範囲のコミットごとの差分の足された行。マージ以外はそのコミットの差分、2 親のマージは remerge（解決が持ち込んだ中身）。
+              後のコミットで消えた行も入る。失敗（remerge が使えない git を含む）は None。"""
+              rc, out = git("log", "--no-merges", "-p", "--no-renames", "--format=", *DIFF_FLAGS, "-U0", BASE + ".." + HEAD)
+              if rc != 0:
+                  return None
+              lines = parse_added(out)
+              if has_merge:
+                  rc, out = git("log", *REMERGE, "-p", "--format=", *DIFF_FLAGS, "-U0", BASE + ".." + HEAD)
+                  if rc != 0:
+                      return None
+                  lines += parse_added(out)
+              return lines
+
+
+          class Gitleaks:
+              """gitleaks の呼び出しは、ここだけ。どの呼び出しにも同じ隔離を付ける:
+              既定の規則だけ（--config の useDefault）・空の --gitleaks-ignore-path・--ignore-gitleaks-allow・カレントは空の一時フォルダ・GITLEAKS_* の環境変数を外す。
+              git の走査の起点は git のフォルダ（作業ツリーの .gitleaksignore を読ませない）。"""
+
+              def __init__(self, exe):
+                  self.exe = exe
+                  self.work = tempfile.mkdtemp(prefix="factory-check-")
+                  self.toml = os.path.join(self.work, "default.toml")
+                  with open(self.toml, "w", encoding="utf-8") as f:
+                      f.write("[extend]\nuseDefault = true\n")
+                  self.ignore_dir = os.path.join(self.work, "ignore")
+                  self.cwd = os.path.join(self.work, "cwd")
+                  os.mkdir(self.ignore_dir)
+                  os.mkdir(self.cwd)
+                  self.count = 0
+
+              def scan(self, name, sub, stdin=None, source=None, log_opts=None):
+                  self.count += 1
+                  report = os.path.join(self.work, "report-%d.json" % self.count)
+                  cmd = [self.exe, sub]
+                  if source is not None:
+                      cmd.append(source)
+                  if log_opts is not None:
+                      cmd += ["--log-opts", log_opts]
+                  cmd += ["--config", self.toml, "--gitleaks-ignore-path", self.ignore_dir, "--ignore-gitleaks-allow",
+                          "--redact", "--no-banner", "--exit-code", "2", "--report-format", "json", "--report-path", report]
+                  env = {k: v for k, v in os.environ.items() if not k.startswith("GITLEAKS_")}
+                  try:
+                      r = subprocess.run(cmd, cwd=self.cwd, input=stdin, capture_output=True, timeout=600, env=env)
+                      code = r.returncode
+                  except (OSError, subprocess.SubprocessError):
+                      fail("secret-scan-failed", name)
+                      return
+                  findings = None
+                  try:
+                      with open(report, encoding="utf-8") as f:
+                          data = json.load(f)
+                      if isinstance(data, list):
+                          findings = data
+                  except (OSError, ValueError):
+                      pass
+                  if code == 0 and findings is not None and not findings:
+                      return
+                  if code == 2 or (code == 0 and findings):
+                      fail("secret-found", name)
+                      for item in (findings or [])[:20]:
+                          if isinstance(item, dict):
+                              print("  rule=%s file=%s line=%s commit=%s" % (
+                                  clean(item.get("RuleID", "")), clean(item.get("File", "")),
+                                  clean(item.get("StartLine", "")), clean(str(item.get("Commit", ""))[:8])))
+                      return
+                  fail("secret-scan-failed", name)
+
+              def scan_lines(self, name, lines):
+                  if lines:
+                      self.scan(name, "stdin", stdin=b"\n".join(lines) + b"\n")
+
+
+          if range_ok:
+              if not GITLEAKS or not os.path.isfile(GITLEAKS) or not os.access(GITLEAKS, os.X_OK):
+                  fail("secret-scan-failed", "gitleaks-missing")
+              else:
+                  gl = Gitleaks(GITLEAKS)
+                  rc, out = git("rev-parse", "--absolute-git-dir")
+                  git_dir = text(out).strip()
+                  if rc != 0 or not git_dir:
+                      fail("secret-scan-failed", "git-dir")
+                  else:
+                      gl.scan("commits", "git", source=git_dir, log_opts=BASE + ".." + HEAD)
+                      for name, getter in (("history", history_added), ("diff", diff_added)):
+                          lines = getter()
+                          if lines is None:
+                              fail("secret-scan-failed", name)
+                          else:
+                              gl.scan_lines(name, lines)
+
+          # ---- 検査 2: 触ってはいけないファイル ----
+          FORBIDDEN_DIRS = (".github/workflows/",)
+          FORBIDDEN_PATHS = (".github/codeowners", "codeowners", "docs/codeowners")
+          FORBIDDEN_NAMES = (".gitleaks.toml", ".gitleaksignore")
+          FORBIDDEN_SUFFIX = (".pem", ".key", ".p12", ".pfx")
+
+
+          def parse_extra(raw):
+              globs = []
+              for line in raw.splitlines():
+                  line = line.strip()
+                  if not line:
+                      continue
+                  if CTRL.search(line) or line.startswith("/") or ".." in line.split("/"):
+                      return None
+                  globs.append(line.lower())
+              return globs
+
+
+          def forbidden(path, extra):
+              low = path.lower()
+              base = low.rsplit("/", 1)[-1]
+              if any(low.startswith(d) for d in FORBIDDEN_DIRS) or low in FORBIDDEN_PATHS:
+                  return True
+              if base in FORBIDDEN_NAMES or base.endswith(FORBIDDEN_SUFFIX) or base.startswith(".env"):
+                  return True
+              for g in extra:
+                  if g.endswith("/"):
+                      if low.startswith(g):
+                          return True
+                  elif "/" in g:
+                      if fnmatch.fnmatchcase(low, g):
+                          return True
+                  elif fnmatch.fnmatchcase(base, g):
+                      return True
+              return False
+
+
+          if range_ok:
+              extra = parse_extra(EXTRA)
+              if extra is None:
+                  fail("config-invalid", "FACTORY_CHECK_EXTRA_FORBIDDEN")
+                  extra = []
+              names = set()
+              reads = [("log", "--no-merges", "--name-only", "--no-renames", "-z", "--format=", *DIFF_FLAGS, BASE + ".." + HEAD),
+                       ("diff", "--name-only", "--no-renames", "-z", *DIFF_FLAGS, BASE + "..." + HEAD)]
+              if has_merge:  # マージの解決で足して、別のマージの解決で消したものも拾う
+                  reads.append(("log", *REMERGE, "--name-only", "-z", "--format=", *DIFF_FLAGS, BASE + ".." + HEAD))
+              for args in reads:
+                  rc, out = git(*args)
+                  if rc != 0:
+                      fail("forbidden-scan-failed")
+                  names.update(text(n) for n in out.split(b"\0") if n)
+              bad = sorted(n for n in names if forbidden(n, extra))
+              for n in bad[:50]:
+                  fail("forbidden-file", n)
+              if len(bad) > 50:
+                  print("factory-check: forbidden-file ... (%d files)" % len(bad))
+
+          # ---- 検査 3: 名義 ----
+          def is_bot(name, email):
+              return name == BOT_NAME and email.lower() == BOT_EMAIL.lower()
+
+
+          def identity(sha):
+              rc, out = git("log", "-1", "--format=%an%x00%ae%x00%cn%x00%ce", sha)
+              parts = text(out).rstrip("\n").split("\0")
+              return parts if rc == 0 and len(parts) == 4 else None
+
+
+          def update_branch_merge(sha, parents):
+              """Update branch の例外: 木が衝突の無い自動マージの結果と一致し、親の 1 つが base に含まれる。名義は問わない。"""
+              rc, out = git("merge-tree", "--write-tree", parents[0], parents[1])
+              if rc != 0:
+                  return False
+              lines = text(out).splitlines()
+              if not lines or not SHA_RE.fullmatch(lines[0].strip()):
+                  return False
+              rc, tree = git("rev-parse", sha + "^{tree}")
+              if rc != 0 or text(tree).strip() != lines[0].strip():
+                  return False
+              return any(git("merge-base", "--is-ancestor", p, BASE)[0] == 0 for p in parents)
+
+
+          if range_ok and config_ok and (HEAD_REF.startswith(PREFIX) or PR_AUTHOR.casefold() == BOT_LOGIN.casefold()):
+              for commit in commits:
+                  sha, parents = commit[0], commit[1:]
+                  who = identity(sha)
+                  if len(parents) >= 3 or len(parents) == 0:
+                      fail("identity-mismatch", short(sha) + " parents")
+                  elif who is None:
+                      fail("identity-mismatch", short(sha) + " unreadable")
+                  elif len(parents) == 1:
+                      if not is_bot(who[0], who[1]):
+                          fail("identity-mismatch", short(sha) + " author")
+                      if not is_bot(who[2], who[3]):
+                          fail("identity-mismatch", short(sha) + " committer")
+                  else:
+                      if not ((is_bot(who[0], who[1]) and is_bot(who[2], who[3])) or update_branch_merge(sha, parents)):
+                          fail("identity-mismatch", short(sha) + " merge")
+
+          if FAILS:
+              print("factory-check: failed (" + ",".join(sorted(set(FAILS))) + ")")
+              sys.exit(1)
+          print("factory-check: ok")
+          FACTORY_CHECK_PY
